@@ -167,11 +167,10 @@ def saveReportToDisk(evID, report_directory, report):
     """
     Store the generated report on disk.
     """
-    if not os.path.isdir(report_directory):
-        os.makedirs(report_directory)
-    with open(os.path.join(report_directory,
-                            f"{evID.replace('/', '_')}_report.txt"), 'w') as f:
-        f.writelines(report)
+    os.makedirs(report_directory, exist_ok=True)
+    path = os.path.join(report_directory, f"{evID.replace('/', '_')}_report.txt")
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(report)
 
 
 if __name__ == "__main__":
