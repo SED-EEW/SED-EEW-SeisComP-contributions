@@ -4,7 +4,7 @@
 
 * sceewlog
   
-   * [#96] Use utf-8 encoding to write report to disk - fixes silent failure when special chars are contained in FEP regions names
+   * [#99] Use utf-8 encoding to write report to disk - fixes silent failure when special chars are contained in FEP regions names
 
    * [#95] Create separate logReport module for email send; add centroid coord in separate finite source table; add app alert index, and modify email subject 
 
