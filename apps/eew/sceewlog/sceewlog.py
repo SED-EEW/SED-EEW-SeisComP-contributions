@@ -28,6 +28,9 @@ import seiscomp.config, seiscomp.datamodel, seiscomp.system, seiscomp.utils
 import seiscomp.geo
 import socket
 import json
+import subprocess
+import shlex
+import concurrent.futures
 
 import logReports
 
@@ -104,6 +107,12 @@ class Listener(seiscomp.client.Application):
         self.eewComment = True #
 
         self.eewScript= None 
+        
+        # Dedicated background thread pool for non-blocking SMTP report emails
+        self.email_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=2,
+            thread_name_prefix="smtp_email_worker"
+        )
 
     def validateParameters(self):
         try:
@@ -265,19 +274,15 @@ class Listener(seiscomp.client.Application):
             seiscomp.logging.warning('Not possible to read EEW.script. Setting this to None')
             self.eewScript = None
 
-        if self.eewScript is not None :
-            
+        if self.eewScript is not None:
             self.profilesInitConfig()
             if self.assocMagActivate:
                 self.prioritiesInitConfig()
-            
+
             logprefix = '/tmp/sceewlog-script.'
-            print("%s test=1 > %slog 2> %serr &" % ( self.eewScript, 
-                                                           logprefix,
-                                                           logprefix ))
-            os.system( "%s test=1 > %slog 2> %serr &" % ( self.eewScript, 
-                                                           logprefix,
-                                                           logprefix ) )
+            cmd = f"{self.eewScript} test=1 > {logprefix}log 2> {logprefix}err"
+            seiscomp.logging.info(cmd)
+            subprocess.Popen(cmd, shell=True, start_new_session=True)
 
         return True
         
@@ -343,35 +348,46 @@ class Listener(seiscomp.client.Application):
     
     #Firebase Cloud Messaging
     def fcmInitConfig(self):
-        #loading cities and language
+        # Loading cities and language
         self.locationAndLanguage()
-        
-        if self.fcmTopicNotification:
-            try:
-                self.fcmDataFile = self.configGetString("FCM.dataFile")
-                seiscomp.logging.info('Data file that contains Authorization Key and topic is:\n %s\n' % self.fcmDataFile )
-            except:
+
+        try:
+            self.fcmDataFile = self.configGetString("FCM.dataFile")
+            seiscomp.logging.info(
+                'Data file that contains Authorization Key and topic is:\n %s\n'
+                % self.fcmDataFile
+            )
+        except Exception:
+            self.fcmDataFile = None
+            if self.fcmTopicNotification:
                 seiscomp.logging.warning('Not possible to read FCM.dataFile')
                 seiscomp.logging.warning('Disabling FCM')
                 self.fcm = False
-                pass
-        
-        
-        if self.fcm:   
+
+        if self.fcm:
             from eews2fcm import eews2fcm
             try:
-                if self.fcmTopicNotification:
-                    self.moFcm = eews2fcm( self.hlCitiesFile, self.hlLanguage, self.fcmDataFile )
-                    self.moFcm.readFcmDataFile()
-                if self.fcmEewMessageComment and not self.fcmTopicNotification:
-                    self.moFcm = eews2fcm( self.hlCitiesFile, self.hlLanguage)
+                if self.fcmDataFile:
+                    self.moFcm = eews2fcm(
+                        self.hlCitiesFile,
+                        self.hlLanguage,
+                        self.fcmDataFile,
+                        logDir=self.ei.logDir(),
+                    )
+                    if self.moFcm.readFcmDataFile() != 0:
+                        seiscomp.logging.error("Failed to parse FCM.dataFile")
+                        sys.exit(-1)
+                elif self.fcmEewMessageComment and not self.fcmTopicNotification:
+                    self.moFcm = eews2fcm(
+                        self.hlCitiesFile,
+                        self.hlLanguage,
+                        logDir=self.ei.logDir(),
+                    )
             except Exception as e:
-                seiscomp.logging.error("Not possible to instancing eews2fcm object")
+                seiscomp.logging.error("Not possible to instantiate eews2fcm object")
                 seiscomp.logging.error("error: %s" % e)
                 sys.exit(-1)
-        
-        self.locationAndLanguage()
-                
+    
     #cap headline change    
     def hlChangeInitConfig(self):
         
@@ -802,30 +818,28 @@ class Listener(seiscomp.client.Application):
         return None
 
     def execScript(self, magID, updateno, **opt):
-
         if self.eewScript is None:
-            return        
-        
+            return
+
         seiscomp.logging.debug("Sending an alert for magnitude %s " % magID)
         orgID = self.origin_lookup[magID]
         evID = self.event_lookup[orgID]
 
-        eew_parameters = self.event_dict[evID]['updates'][ updateno ]
-        script_args = ' '.join(["%s='%s'" % ( k, v ) for i, (k, v) in enumerate(eew_parameters.items())])
-        
-        script_args += ' evID='+evID
-        script_args += ' orgID='+orgID
-        
-        for k in opt:
-            script_args += ' %s=%s '%(k, opt[k])
+        eew_parameters = self.event_dict[evID]['updates'][updateno]
+        script_args = ' '.join(
+            [f"{k}={shlex.quote(str(v))}" for k, v in eew_parameters.items()]
+        )
+
+        script_args += f" evID={shlex.quote(str(evID))}"
+        script_args += f" orgID={shlex.quote(str(orgID))}"
+
+        for k, v in opt.items():
+            script_args += f" {k}={shlex.quote(str(v))}"
 
         logprefix = '/tmp/sceewlog-script.'
-        com = "%s %s > %slog 2> %serr &" % ( self.eewScript, 
-                                             script_args, 
-                                             logprefix,
-                                             logprefix ) 
-        seiscomp.logging.debug( com )
-        os.system( com )
+        com = f"{self.eewScript} {script_args} > {logprefix}log 2> {logprefix}err"
+        seiscomp.logging.debug(com)
+        subprocess.Popen(com, shell=True, start_new_session=True)
 
     def sendAlert(self, magID):
         """
@@ -871,91 +885,106 @@ class Listener(seiscomp.client.Application):
             self.udevt.send( self.udevt.message_encoder( ep ) )
         
         # Check if FCM is enabled. If not, stop here.
-        
         if not self.fcm:
             return
-        
+
         # Get the total number of alerts sent so far (including this one)
         numEEW = self.event_dict[evID]['alert_counter']
-        
+
         # Calculate update index (0-based) for this specific event
         # (for example: 1st alert -> count 1 -> index 0)
         updateIndex = max(0, numEEW - 1)
-        
-        # Check and Save Event Info to Firestore if enabled
-        if self.moFcm and getattr(self.moFcm, 'saveEvtInfo', False):
-            self.moFcm.save_info(ep, updateIndex)
 
-        # Send Topic Notification through FCM if enabled
-        if self.fcmTopicNotification:
-            self.moFcm.send( ep )
-        
-        if self.fcmEewMessageComment:
-            # eew message will be sent to the messaging system and persist it in the db as a comment for the magnitude object.
+        # 1. Highest priority: Send Topic Notification through FCM first
+        if self.fcmTopicNotification and self.moFcm:
+            self.moFcm.send(ep, update_number=updateIndex)
+
+        # 2. Persist eewmessage comment in SeisComP messaging system
+        if self.fcmEewMessageComment and self.moFcm:
             try:
-                seiscomp.logging.debug(f"Creating and sending a comment type: eewmessage for the magnitude: {magID}")
-                
+                seiscomp.logging.debug(
+                    f"Creating and sending a comment type: eewmessage for the magnitude: {magID}"
+                )
+
                 mag = self.cache.get(seiscomp.datamodel.Magnitude, magID)
-                
-                # Creating the message JSON
-                _message = self.moFcm.message_creator( ep )
-                _message_str = json.dumps( _message )
-                
-                # Comment
-                comment = seiscomp.datamodel.Comment();
-                comment.setId("eewmessage")
-                comment.setText(str( _message_str ))
-                
-                #creation info
-                ci = seiscomp.datamodel.CreationInfo()
-                ci.setCreationTime(seiscomp.core.Time().GMT())
-                comment.setCreationInfo(ci)
-                
-                #adding the comment object to mag object
-                mag.add(comment)
-                
-                #Notifies
-                n = seiscomp.datamodel.Notifier(mag.publicID(), seiscomp.datamodel.OP_ADD, comment)
-                seiscomp.logging.debug("Notifier is enabled to send the alert message?: %s" % seiscomp.datamodel.Notifier.IsEnabled() )
-                msg = seiscomp.datamodel.NotifierMessage()
-                msg.attach(n)
-                a=self.connection().send( 'MAGNITUDE', msg )
-                seiscomp.logging.debug("Message comment sent? %s" % "Yes" if a else "No, failed" )
+
+                # Creating the message JSON with updateNumber included
+                _message = self.moFcm.message_creator(ep, update_number=updateIndex)
+                if _message != -1:
+                    _message_str = json.dumps(_message)
+
+                    # Comment
+                    comment = seiscomp.datamodel.Comment()
+                    comment.setId("eewmessage")
+                    comment.setText(str(_message_str))
+
+                    # Creation info
+                    ci = seiscomp.datamodel.CreationInfo()
+                    ci.setCreationTime(seiscomp.core.Time().GMT())
+                    comment.setCreationInfo(ci)
+
+                    # Adding the comment object to mag object
+                    mag.add(comment)
+
+                    # Notifies
+                    n = seiscomp.datamodel.Notifier(
+                        mag.publicID(), seiscomp.datamodel.OP_ADD, comment
+                    )
+                    seiscomp.logging.debug(
+                        "Notifier is enabled to send the alert message?: %s"
+                        % seiscomp.datamodel.Notifier.IsEnabled()
+                    )
+                    msg = seiscomp.datamodel.NotifierMessage()
+                    msg.attach(n)
+                    a = self.connection().send('MAGNITUDE', msg)
+                    seiscomp.logging.debug(
+                        "Message comment sent? %s" % ("Yes" if a else "No, failed")
+                    )
             except Exception as e:
-                seiscomp.logging.error("There was an error while notifying a comment with the message dictionary for the app.")
+                seiscomp.logging.error(
+                    "There was an error while notifying a comment with the message dictionary for the app."
+                )
                 seiscomp.logging.error("Error message: %s" % repr(e))
-        
-        
-        # Adding a comment on magnitude object with
-        # the number of times of EEW alert was sent (if enabled)
+
+        # 3. Persist EEW alert counter comment on magnitude object
         if self.eewComment:
             try:
-                #Notifying a comment about EEW on the magnitude object
                 mag = self.cache.get(seiscomp.datamodel.Magnitude, magID)
-                comment = seiscomp.datamodel.Comment();
+                comment = seiscomp.datamodel.Comment()
                 comment.setId("EEW")
                 comment.setText(str(numEEW))
-                
-                #creation info
+
+                # Creation info
                 ci = seiscomp.datamodel.CreationInfo()
                 ci.setCreationTime(seiscomp.core.Time().GMT())
                 comment.setCreationInfo(ci)
-                
-                #adding the comment object to mag object
+
+                # Adding the comment object to mag object
                 mag.add(comment)
-                
-                #Notifies
-                n = seiscomp.datamodel.Notifier(mag.publicID(), seiscomp.datamodel.OP_ADD, comment)
-                seiscomp.logging.debug("Notifier is enabled?: %s" % seiscomp.datamodel.Notifier.IsEnabled() )
+
+                # Notifies
+                n = seiscomp.datamodel.Notifier(
+                    mag.publicID(), seiscomp.datamodel.OP_ADD, comment
+                )
+                seiscomp.logging.debug(
+                    "Notifier is enabled?: %s" % seiscomp.datamodel.Notifier.IsEnabled()
+                )
                 msg = seiscomp.datamodel.NotifierMessage()
                 msg.attach(n)
-                a=self.connection().send( 'MAGNITUDE', msg )
-                seiscomp.logging.debug("Comment sent? %s" % "Yes" if a else "No, failed" )
-                seiscomp.logging.debug("EEW alert sent so far: %s" % str( numEEW ) )
+                a = self.connection().send('MAGNITUDE', msg)
+                seiscomp.logging.debug(
+                    "Comment sent? %s" % ("Yes" if a else "No, failed")
+                )
+                seiscomp.logging.debug("EEW alert sent so far: %s" % str(numEEW))
             except Exception as e:
-                seiscomp.logging.error("There was an error while notifying a comment with the Num of times that EEW alert were sent")
+                seiscomp.logging.error(
+                    "There was an error while notifying a comment with the Num of times that EEW alert were sent"
+                )
                 seiscomp.logging.error("Error message: %s" % repr(e))
 
+        # 4. Lowest priority: Save Event Info to Firestore last
+        if self.moFcm and getattr(self.moFcm, 'saveEvtInfo', False):
+            self.moFcm.save_info(ep, updateIndex)
 
     def handleMagnitude(self, magnitude, parentID):
         """
@@ -1095,7 +1124,14 @@ class Listener(seiscomp.client.Application):
 
     def sendMail(self, evt, test=False):
         """
-        Email reports.
+        Dispatch report email asynchronously so SMTP timeouts never block the main loop.
+        """
+        evt_copy = evt.copy() if isinstance(evt, dict) else {}
+        self.email_executor.submit(self._send_mail_worker, evt_copy, test)
+
+    def _send_mail_worker(self, evt, test=False):
+        """
+        Background worker to send report emails via SMTP.
         """
         if test:
             msg = MIMEText(f"sceewlog was started on {self.hostname}")
@@ -1115,33 +1151,50 @@ class Listener(seiscomp.client.Application):
             subject += ' / %.2f' % evt['max_likelihood']
             subject += ' / %s' % evt['region'] if evt['region'] else ''
             msg['Subject'] = subject
+
         msg['From'] = self.email_sender
-        msg['To'] = "eew-recipients" # just for display, actual recipients are passed to sendmail() as a list.
+        msg['To'] = "eew-recipients"
         utc_date = datetime.datetime.now(tz=tz.gettz('UTC'))
         msg['Date'] = utc_date.strftime("%a, %d %b %Y %T %z")
+
         try:
             if self.ssl:
-                s = smtplib.SMTP_SSL(host=self.smtp_server,
-                                     port=self.email_port, timeout=5)
+                s = smtplib.SMTP_SSL(
+                    host=self.smtp_server, port=self.email_port, timeout=5
+                )
             else:
-                s = smtplib.SMTP(host=self.smtp_server, port=self.email_port,
-                                 timeout=5)
+                s = smtplib.SMTP(
+                    host=self.smtp_server, port=self.email_port, timeout=5
+                )
         except Exception as e:
-            seiscomp.logging.warning('Cannot connect to smtp server: %s' % e)
+            sys.stderr.write(f"Cannot connect to smtp server: {e}\n")
             return
+
         try:
             if self.tls:
                 s.starttls()
             if self.auth:
                 s.login(self.username, self.password)
-            s.sendmail(self.email_sender,
-                       self.email_recipients, msg.as_string())
+            s.sendmail(
+                self.email_sender, self.email_recipients, msg.as_string()
+            )
         except Exception as e:
-            seiscomp.logging.warning('Email could not be sent: %s' % e)
-        try:
-            s.quit()  
-        except Exception as e:
-            seiscomp.logging.warning("Error quiting smtp conexion: %s" % e)
+            sys.stderr.write(f"Email could not be sent: {e}\n")
+        finally:
+            try:
+                s.quit()
+            except Exception:
+                pass
+
+    def done(self):
+        """
+        Cleanup background processes and thread pools on application shutdown.
+        """
+        if self.moFcm is not None:
+            self.moFcm.shutdown()
+        if hasattr(self, "email_executor"):
+            self.email_executor.shutdown(wait=False)
+        seiscomp.client.Application.done(self)
         
     def processComments(self):
         """
@@ -1439,8 +1492,10 @@ class Listener(seiscomp.client.Application):
                 break
                             
         if len(self.profilesDic) == 0:
-            #no profiles. Any origin and mag is reported
-            seiscomp.logging.info('No profiles but activeMQ enabled. sending an alert...')
+            # No profiles. Any origin and mag is reported
+            seiscomp.logging.info('No profiles but activeMQ/FCM enabled. Sending an alert...')
+            self.event_dict[evID]['updates'][updateno]['eew'] = True
+            self.event_dict[evID]['alert_counter'] += 1
             self.event_dict[evID]['lastupdatesent'] = updateno 
             self.event_dict[evID]['alert'] = True
 
