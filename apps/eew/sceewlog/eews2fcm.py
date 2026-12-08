@@ -33,11 +33,11 @@ import seiscomp.system
 from headlinealert import HeadlineAlert as hl
 
 
-def _setup_worker_logger(log_dir):
+def _setup_worker_logger(log_dir, debug=True):
     """Configure a standard Python rotating file logger in SeisComP's logDir with 7-day retention."""
     logger = logging.getLogger("eews2fcm_worker")
     if not logger.handlers:
-        logger.setLevel(logging.INFO)
+        logger.setLevel(logging.DEBUG if debug else logging.INFO)
         os.makedirs(log_dir, exist_ok=True)
         log_path = os.path.join(log_dir, "eews2fcm_workers.log")
         handler = TimedRotatingFileHandler(
@@ -49,7 +49,7 @@ def _setup_worker_logger(log_dir):
             utc=True,
         )
         formatter = logging.Formatter(
-            "%(asctime)s [%(processName)s] %(levelname)s: %(message)s"
+            "%(asctime)s [%(processName)s:%(process)d] %(levelname)s: %(message)s"
         )
         handler.setFormatter(formatter)
         logger.addHandler(handler)
@@ -59,25 +59,39 @@ def _setup_worker_logger(log_dir):
 def _fcm_worker_loop(queue, config_dict):
     """Background process dedicated exclusively to building and sending FCM notifications."""
     logger = _setup_worker_logger(config_dict["logDir"])
-    hlalert = hl(config_dict["worldCitiesFile"])
-    cities_dic = hlalert.csvFile2dic(hlalert.dataFile)
-
-    scopes = ["https://www.googleapis.com/auth/firebase.messaging"]
-    creds = service_account.Credentials.from_service_account_file(
-        config_dict["serviceAccountFile"], scopes=scopes
+    logger.info(
+        f"FCM worker process started (PID={os.getpid()}), topic='{config_dict['topic']}'. Waiting for events..."
     )
-    auth_req = google.auth.transport.requests.Request()
-    session = requests.Session()
-    url = f"https://fcm.googleapis.com/v1/projects/{config_dict['projectId']}/messages:send"
+
+    try:
+        hlalert = hl(config_dict["worldCitiesFile"])
+        cities_dic = hlalert.csvFile2dic(hlalert.dataFile)
+
+        scopes = ["https://www.googleapis.com/auth/firebase.messaging"]
+        creds = service_account.Credentials.from_service_account_file(
+            config_dict["serviceAccountFile"], scopes=scopes
+        )
+        auth_req = google.auth.transport.requests.Request()
+        session = requests.Session()
+        url = f"https://fcm.googleapis.com/v1/projects/{config_dict['projectId']}/messages:send"
+        logger.debug("FCM worker credentials and cities dictionary loaded successfully.")
+    except Exception as e:
+        logger.error(f"Failed to initialize FCM worker resources: {e}")
+        return
 
     while True:
         task = queue.get()
         if task is None:
+            logger.info("FCM worker received shutdown signal. Exiting.")
             break
 
         try:
+            logger.debug(
+                f"Dequeued FCM task for event {task['evtid']} (update {task['updateNumber']})"
+            )
             # Refresh OAuth2 token only when expired or not yet initialized
             if not creds.valid or not creds.token:
+                logger.debug("Refreshing Google OAuth2 access token...")
                 creds.refresh(auth_req)
 
             payload = eews2fcm.build_fcm_payload(
@@ -104,6 +118,7 @@ def _fcm_worker_loop(queue, config_dict):
 def _firestore_worker_loop(queue, config_dict):
     """Isolated background process dedicated exclusively to Firestore logging."""
     logger = _setup_worker_logger(config_dict["logDir"])
+    logger.info(f"Firestore worker process started (PID={os.getpid()}). Initializing client...")
     backoff_until = 0.0
 
     try:
@@ -112,7 +127,9 @@ def _firestore_worker_loop(queue, config_dict):
             firebase_admin.initialize_app(cred)
         db = firestore.client()
         collection_name = config_dict["collectionName"]
-        logger.info(f"Firestore worker initialized for collection: {collection_name}")
+        logger.info(
+            f"Firestore worker ready for collection '{collection_name}'. Waiting for events..."
+        )
     except Exception as e:
         logger.error(f"Failed to initialize Firestore in worker process: {e}")
         return
@@ -120,15 +137,18 @@ def _firestore_worker_loop(queue, config_dict):
     while True:
         task = queue.get()
         if task is None:
+            logger.info("Firestore worker received shutdown signal. Exiting.")
             break
 
         if time.time() < backoff_until:
+            logger.debug(f"Skipping Firestore write for {task['evtid']} due to quota backoff.")
             continue
 
         try:
             evtid = task["evtid"]
             update_index = task["updateIndex"]
             payload = task["payload"]
+            logger.debug(f"Dequeued Firestore write for {collection_name}/{evtid} (update {update_index})")
 
             doc_ref = db.collection(collection_name).document(evtid)
             doc_ref.set(payload, merge=True, timeout=3.0)
@@ -144,7 +164,6 @@ def _firestore_worker_loop(queue, config_dict):
                 )
             else:
                 logger.error(f"Error saving event info to Firestore: {e}")
-
 
 class eews2fcm:
     # Constructor needs FCM data file containing projectid, service file, and topic.
